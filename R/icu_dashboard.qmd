@@ -1,0 +1,451 @@
+---
+title: "Early Detection of ICU Patient Deterioration Dashboard"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: rows
+    vertical_layout: fill
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(shiny)
+library(plotly)
+library(DT)
+library(corrplot)
+library(flexdashboard)
+
+icu <- read.csv("ICU_dataset_cleaned.csv")
+
+icu <- icu %>%
+  mutate(
+    Outcome = factor(
+      In.hospital_death,
+      levels = c(0, 1),
+      labels = c("Survived", "Died")
+    ),
+    Gender = factor(
+      Gender,
+      levels = c(0, 1),
+      labels = c("Female", "Male")
+    )
+  )
+
+vital_columns <- c(
+  "RespRate_first", "RespRate_last", "RespRate_lowest", "RespRate_highest", "RespRate_median",
+  "Temp_first", "Temp_last", "Temp_lowest", "Temp_highest", "Temp_median",
+  "SysABP_first", "SysABP_last", "SysABP_lowest", "SysABP_highest", "SysABP_median",
+  "DiasABP_first", "DiasABP_last", "DiasABP_lowest", "DiasABP_highest", "DiasABP_median",
+  "NISysABP_first", "NISysABP_last", "NISysABP_lowest", "NISysABP_highest", "NISysABP_median",
+  "NIDiasABP_first", "NIDiasABP_last", "NIDiasABP_lowest", "NIDiasABP_highest", "NIDiasABP_median"
+)
+```
+
+Sidebar {.sidebar}
+=======================================================================
+
+```{r}
+sliderInput(
+  "age_filter",
+  "Select Age Range:",
+  min = min(icu$Age, na.rm = TRUE),
+  max = max(icu$Age, na.rm = TRUE),
+  value = c(min(icu$Age, na.rm = TRUE), max(icu$Age, na.rm = TRUE))
+)
+
+selectInput(
+  "gender_filter",
+  "Select Gender:",
+  choices = c("All", "Female", "Male"),
+  selected = "All"
+)
+
+selectInput(
+  "outcome_filter",
+  "Select Outcome:",
+  choices = c("All", "Survived", "Died"),
+  selected = "All"
+)
+
+selectInput(
+  "vital_filter",
+  "Select Vital Sign:",
+  choices = vital_columns,
+  selected = "RespRate_median"
+)
+```
+
+```{r}
+filtered_icu <- reactive({
+  data <- icu %>%
+    filter(
+      Age >= input$age_filter[1],
+      Age <= input$age_filter[2]
+    )
+  
+  if (input$gender_filter != "All") {
+    data <- data %>% filter(Gender == input$gender_filter)
+  }
+  
+  if (input$outcome_filter != "All") {
+    data <- data %>% filter(Outcome == input$outcome_filter)
+  }
+  
+  data
+})
+```
+
+Overview
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### Total Patients
+
+```{r}
+renderValueBox({
+  valueBox(
+    value = nrow(filtered_icu()),
+    caption = "Filtered ICU Patients",
+    icon = "fa-users"
+  )
+})
+```
+
+### Deaths
+
+```{r}
+renderValueBox({
+  valueBox(
+    value = sum(filtered_icu()$In.hospital_death == 1, na.rm = TRUE),
+    caption = "Patients Who Died",
+    icon = "fa-heartbeat",
+    color = "danger"
+  )
+})
+```
+
+### Mortality Rate
+
+```{r}
+renderValueBox({
+  mortality <- mean(filtered_icu()$In.hospital_death == 1, na.rm = TRUE) * 100
+  
+  valueBox(
+    value = paste0(round(mortality, 2), "%"),
+    caption = "Mortality Rate",
+    icon = "fa-percent",
+    color = "warning"
+  )
+})
+```
+
+### Average Age
+
+```{r}
+renderValueBox({
+  valueBox(
+    value = round(mean(filtered_icu()$Age, na.rm = TRUE), 2),
+    caption = "Average Age",
+    icon = "fa-user"
+  )
+})
+```
+
+Row
+-----------------------------------------------------------------------
+
+### Outcome Distribution
+
+```{r}
+renderPlotly({
+  p <- ggplot(filtered_icu(), aes(x = Outcome, fill = Outcome)) +
+    geom_bar() +
+    theme_minimal() +
+    labs(
+      title = "Patient Outcome Distribution",
+      x = "Outcome",
+      y = "Number of Patients"
+    )
+  
+  ggplotly(p)
+})
+```
+
+### Age Distribution by Outcome
+
+```{r}
+renderPlotly({
+  p <- ggplot(filtered_icu(), aes(x = Age, fill = Outcome)) +
+    geom_histogram(bins = 30, alpha = 0.7) +
+    theme_minimal() +
+    labs(
+      title = "Age Distribution by Outcome",
+      x = "Age",
+      y = "Count"
+    )
+  
+  ggplotly(p)
+})
+```
+
+Vital Signs Analysis
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### Selected Vital Sign vs Outcome
+
+```{r}
+renderPlotly({
+  p <- ggplot(
+    filtered_icu(),
+    aes(
+      x = Outcome,
+      y = .data[[input$vital_filter]],
+      fill = Outcome
+    )
+  ) +
+    geom_boxplot() +
+    theme_minimal() +
+    labs(
+      title = paste(input$vital_filter, "by Patient Outcome"),
+      x = "Outcome",
+      y = input$vital_filter
+    )
+  
+  ggplotly(p)
+})
+```
+
+### Selected Vital Sign Distribution
+
+```{r}
+renderPlotly({
+  p <- ggplot(
+    filtered_icu(),
+    aes(
+      x = .data[[input$vital_filter]],
+      fill = Outcome
+    )
+  ) +
+    geom_density(alpha = 0.5) +
+    theme_minimal() +
+    labs(
+      title = paste("Distribution of", input$vital_filter),
+      x = input$vital_filter,
+      y = "Density"
+    )
+  
+  ggplotly(p)
+})
+```
+
+Respiration and Temperature
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### Respiratory Rate by Outcome
+
+```{r}
+renderPlotly({
+  p <- ggplot(filtered_icu(), aes(x = Outcome, y = RespRate_median, fill = Outcome)) +
+    geom_boxplot() +
+    theme_minimal() +
+    labs(
+      title = "Median Respiratory Rate by Outcome",
+      x = "Outcome",
+      y = "Median Respiratory Rate"
+    )
+  
+  ggplotly(p)
+})
+```
+
+### Temperature by Outcome
+
+```{r}
+renderPlotly({
+  p <- ggplot(filtered_icu(), aes(x = Outcome, y = Temp_median, fill = Outcome)) +
+    geom_boxplot() +
+    theme_minimal() +
+    labs(
+      title = "Median Temperature by Outcome",
+      x = "Outcome",
+      y = "Median Temperature"
+    )
+  
+  ggplotly(p)
+})
+```
+
+Blood Pressure Analysis
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### Systolic Blood Pressure
+
+```{r}
+renderPlotly({
+  p <- ggplot(filtered_icu(), aes(x = Outcome, y = SysABP_median, fill = Outcome)) +
+    geom_boxplot() +
+    theme_minimal() +
+    labs(
+      title = "Median Systolic Blood Pressure by Outcome",
+      x = "Outcome",
+      y = "Median SysABP"
+    )
+  
+  ggplotly(p)
+})
+```
+
+### Diastolic Blood Pressure
+
+```{r}
+renderPlotly({
+  p <- ggplot(filtered_icu(), aes(x = Outcome, y = DiasABP_median, fill = Outcome)) +
+    geom_boxplot() +
+    theme_minimal() +
+    labs(
+      title = "Median Diastolic Blood Pressure by Outcome",
+      x = "Outcome",
+      y = "Median DiasABP"
+    )
+  
+  ggplotly(p)
+})
+```
+
+Time Trend Analysis
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### Respiratory Rate vs ICU Time
+
+```{r}
+renderPlotly({
+  p <- ggplot(
+    filtered_icu(),
+    aes(
+      x = time_in_minutes,
+      y = RespRate_median,
+      color = Outcome
+    )
+  ) +
+    geom_point(alpha = 0.5) +
+    geom_smooth(se = FALSE) +
+    theme_minimal() +
+    labs(
+      title = "Respiratory Rate vs ICU Stay Duration",
+      x = "Time in ICU Minutes",
+      y = "Median Respiratory Rate"
+    )
+  
+  ggplotly(p)
+})
+```
+
+### Temperature vs ICU Time
+
+```{r}
+renderPlotly({
+  p <- ggplot(
+    filtered_icu(),
+    aes(
+      x = time_in_minutes,
+      y = Temp_median,
+      color = Outcome
+    )
+  ) +
+    geom_point(alpha = 0.5) +
+    geom_smooth(se = FALSE) +
+    theme_minimal() +
+    labs(
+      title = "Temperature vs ICU Stay Duration",
+      x = "Time in ICU Minutes",
+      y = "Median Temperature"
+    )
+  
+  ggplotly(p)
+})
+```
+
+Correlation Analysis
+=======================================================================
+
+### Correlation Heatmap
+
+```{r}
+renderPlot({
+  numeric_data <- filtered_icu() %>%
+    select(
+      Age,
+      RespRate_median,
+      Temp_median,
+      SysABP_median,
+      DiasABP_median,
+      NISysABP_median,
+      NIDiasABP_median,
+      time_in_minutes,
+      In.hospital_death
+    )
+  
+  corr <- cor(numeric_data, use = "complete.obs")
+  
+  corrplot(
+    corr,
+    method = "color",
+    type = "upper",
+    tl.cex = 0.8
+  )
+})
+```
+
+Summary Statistics
+=======================================================================
+
+### Group Summary by Outcome
+
+```{r}
+renderDT({
+  summary_table <- filtered_icu() %>%
+    group_by(Outcome) %>%
+    summarise(
+      Patients = n(),
+      Avg_Age = round(mean(Age, na.rm = TRUE), 2),
+      Avg_RespRate = round(mean(RespRate_median, na.rm = TRUE), 2),
+      Avg_Temperature = round(mean(Temp_median, na.rm = TRUE), 2),
+      Avg_SysABP = round(mean(SysABP_median, na.rm = TRUE), 2),
+      Avg_DiasABP = round(mean(DiasABP_median, na.rm = TRUE), 2),
+      Avg_ICU_Time = round(mean(time_in_minutes, na.rm = TRUE), 2)
+    )
+  
+  datatable(summary_table, options = list(pageLength = 5))
+})
+```
+
+Data Table
+=======================================================================
+
+### Full ICU Dataset
+
+```{r}
+renderDT({
+  datatable(
+    filtered_icu(),
+    options = list(
+      pageLength = 10,
+      scrollX = TRUE
+    )
+  )
+})
+```
