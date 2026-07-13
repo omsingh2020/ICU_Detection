@@ -1,0 +1,920 @@
+---
+title: "Warning Signs in the ICU"
+author: "· Narendra Tatikonda · Om Singh · Sachin Poojary"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: rows
+    vertical_layout: fill
+    self_contained: true
+    theme:
+      version: 4
+      bootswatch: cosmo
+---
+
+```{css, echo=FALSE}
+body, .chart-title, p, li, td, th,
+.dataTables_wrapper, table.dataTable,
+pre, code {
+  color: #000000 !important;
+}
+
+.value-box .value,
+.value-box .caption,
+.value-box .inner {
+  color: #000000 !important;
+}
+
+blockquote,
+blockquote p,
+.chart-wrapper blockquote {
+  color: #000000 !important;
+}
+
+.chart-wrapper .chart-notes,
+.chart-wrapper .chart-notes p {
+  color: #000000 !important;
+  font-size: 1rem !important;
+}
+
+.chart-title,
+.chart-wrapper .chart-title {
+  font-size: 1.25rem !important;
+  font-weight: 600 !important;
+}
+```
+
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+
+library(tidyverse)
+library(plotly)
+library(DT)
+library(corrplot)
+library(flexdashboard)
+library(pROC)
+library(ranger)
+library(scales)
+
+col_surv <- "#2E86DE"
+col_died <- "#E74C3C"
+col_gain <- "#27AE60"
+pal      <- c(Survived = col_surv, Died = col_died)
+
+# 1 · LOAD
+
+icu <- read.csv("ICU_dataset_cleaned.csv")
+
+icu <- icu %>%
+  mutate(
+    Outcome = factor(In.hospital_death, levels = c(0, 1),
+                     labels = c("Survived", "Died")),
+    Sex     = factor(Gender, levels = c(0, 1),
+                     labels = c("Female", "Male")),
+    AgeGroup = cut(Age, breaks = c(14, 40, 60, 75, 91),
+                   labels = c("15-40", "41-60", "61-75", "76-90"))
+  )
+
+# 2 · RECOVER THE MISSINGNESS THE UPSTREAM MEDIAN-FILL ERASED
+
+vitals   <- c("SysABP", "DiasABP", "NISysABP", "NIDiasABP", "RespRate", "Temp")
+get_mode <- function(x) as.numeric(names(sort(table(x), decreasing = TRUE))[1])
+
+obs       <- icu                       # NA-preserved copy for honest EDA
+fill_mask <- list()
+for (f in vitals) {
+  cols  <- paste0(f, "_", c("first", "last", "lowest", "highest", "median"))
+  modes <- sapply(icu[cols], get_mode)
+  m     <- Reduce(`&`, Map(function(cc, mm) icu[[cc]] == mm, cols, modes))
+  fill_mask[[f]] <- m
+  obs[m, cols]   <- NA
+}
+
+miss_df <- tibble(
+  Vital = c("Resp. rate", "Sys ABP", "Dias ABP", "NI Sys ABP", "NI Dias ABP", "Temp"),
+  pct   = c(mean(fill_mask$RespRate), mean(fill_mask$SysABP), mean(fill_mask$DiasABP),
+            mean(fill_mask$NISysABP), mean(fill_mask$NIDiasABP), mean(fill_mask$Temp)) * 100
+)
+
+wilson <- function(k, n, z = 1.96) {
+  p <- k / n; dn <- 1 + z^2 / n
+  ct <- (p + z^2 / (2 * n)) / dn
+  hf <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2)) / dn
+  c(lo = (ct - hf) * 100, hi = (ct + hf) * 100)
+}
+or_ci <- function(a, n1, b, n2) {
+  tb <- matrix(c(a, n1 - a, b, n2 - b), 2, byrow = TRUE); tb[tb == 0] <- 0.5
+  or <- (tb[1, 1] * tb[2, 2]) / (tb[1, 2] * tb[2, 1]); se <- sqrt(sum(1 / tb))
+  c(or = or, lo = exp(log(or) - 1.96 * se), hi = exp(log(or) + 1.96 * se))
+}
+
+rr    <- fill_mask$RespRate
+rr_a  <- sum(icu$In.hospital_death[rr]);  rr_n1 <- sum(rr)     # RR never charted
+rr_b  <- sum(icu$In.hospital_death[!rr]); rr_n2 <- sum(!rr)    # RR charted
+rr_or     <- or_ci(rr_a, rr_n1, rr_b, rr_n2)
+rr_chi    <- chisq.test(matrix(c(rr_a, rr_n1 - rr_a, rr_b, rr_n2 - rr_b), 2, byrow = TRUE),
+                        correct = FALSE)
+rr_ci_not <- wilson(rr_a, rr_n1)
+rr_ci_yes <- wilson(rr_b, rr_n2)
+
+
+# 3 · FEATURE ENGINEERING
+
+fe <- icu
+
+# (a) Best-available blood pressure: average the invasive + non-invasive
+
+for (stat in c("first", "last", "lowest", "highest", "median")) {
+  fe[[paste0("Sys_",  stat)]] <- rowMeans(
+    cbind(fe[[paste0("SysABP_",  stat)]], fe[[paste0("NISysABP_",  stat)]]), na.rm = TRUE)
+  fe[[paste0("Dias_", stat)]] <- rowMeans(
+    cbind(fe[[paste0("DiasABP_", stat)]], fe[[paste0("NIDiasABP_", stat)]]), na.rm = TRUE)
+}
+
+# (b) Textbook physiology derived from BP
+fe <- fe %>%
+  mutate(
+    MAP_median    = Dias_median + (Sys_median - Dias_median) / 3,
+    MAP_lowest    = Dias_lowest + (Sys_lowest - Dias_lowest) / 3,
+    PulsePressure = Sys_median - Dias_median
+  )
+
+# (c) Instability (how far a vital swung) and trajectory (did it drift?)
+fe <- fe %>%
+  mutate(
+    Sys_range   = Sys_highest  - Sys_lowest,
+    Temp_range  = Temp_highest - Temp_lowest,
+    Sys_change  = Sys_last  - Sys_first,
+    Temp_change = Temp_last - Temp_first
+  )
+
+# (d) Simple clinical alarm flags a nurse would recognise
+fe <- fe %>%
+  mutate(
+    hypotension = as.integer(Sys_lowest    < 90),
+    low_MAP     = as.integer(MAP_lowest    < 65),
+    fever       = as.integer(Temp_highest  > 38.3),
+    hypothermia = as.integer(Temp_lowest   < 36.0),
+    tachypnea   = as.integer(RespRate_highest > 22),
+    age_x_lowMAP = Age * low_MAP
+  )
+
+
+# 4 · MODEL SET-UP
+
+model_df <- fe %>% mutate(death = factor(In.hospital_death, levels = c(0, 1)))
+
+feat_baseline <- c("Age", "Gender",
+                   "SysABP_median", "DiasABP_median", "NISysABP_median",
+                   "NIDiasABP_median", "Temp_median", "RespRate_median")
+
+feat_engineered <- c(
+  "Age", "Gender",
+  "Sys_median", "Dias_median", "MAP_median", "MAP_lowest", "PulsePressure",
+  "Sys_lowest", "Temp_median", "Temp_lowest", "Temp_highest",
+  "RespRate_median", "RespRate_highest",
+  "Sys_range", "Temp_range", "Sys_change", "Temp_change",
+  "hypotension", "low_MAP", "fever", "hypothermia", "tachypnea",
+  "age_x_lowMAP", "time_in_minutes")
+
+set.seed(42)
+folds <- sample(rep(1:5, length.out = nrow(model_df)))
+
+cv_auc_glm <- function(feats) {
+  aucs <- numeric(5)
+  for (k in 1:5) {
+    tr <- model_df[folds != k, ]; te <- model_df[folds == k, ]
+    f  <- as.formula(paste("death ~", paste(feats, collapse = " + ")))
+    m  <- glm(f, data = tr, family = binomial)
+    p  <- predict(m, te, type = "response")
+    aucs[k] <- as.numeric(pROC::auc(te$death, p, quiet = TRUE))
+  }
+  aucs
+}
+
+# out-of-fold predictions for a logistic model
+cv_glm_oof <- function(feats) {
+  oof <- rep(NA_real_, nrow(model_df))
+  for (k in 1:5) {
+    tr  <- model_df[folds != k, ]; idx <- which(folds == k)
+    m   <- glm(as.formula(paste("death ~", paste(feats, collapse = " + "))),
+               data = tr, family = binomial)
+    oof[idx] <- predict(m, model_df[idx, ], type = "response")
+  }
+  oof
+}
+
+cv_auc_rf <- function(feats) {
+  aucs <- numeric(5)
+  oof  <- rep(NA_real_, nrow(model_df))
+  for (k in 1:5) {
+    idx <- which(folds == k)
+    m   <- ranger(dependent.variable.name = "death",
+                  data = model_df[folds != k, c("death", feats)],
+                  probability = TRUE, num.trees = 400,
+                  min.node.size = 5, seed = 42)
+    p        <- predict(m, model_df[idx, feats])$predictions[, "1"]
+    oof[idx] <- p
+    aucs[k]  <- as.numeric(pROC::auc(model_df$death[idx], p, quiet = TRUE))
+  }
+  list(auc = aucs, oof = oof)
+}
+
+auc_base_glm <- cv_auc_glm(feat_baseline)
+auc_eng_glm  <- cv_auc_glm(feat_engineered)
+rf_res       <- cv_auc_rf(feat_engineered)
+auc_eng_rf   <- rf_res$auc
+oof_rf       <- rf_res$oof
+
+best_auc <- mean(auc_eng_rf)
+lift     <- mean(auc_eng_rf) - mean(auc_base_glm)
+
+# ROC curves — both from OUT-OF-FOLD predictions 
+oof_base <- cv_glm_oof(feat_baseline)
+roc_base <- roc(model_df$death, oof_base, quiet = TRUE)
+roc_eng  <- roc(model_df$death, oof_rf,   quiet = TRUE)
+
+# feature importance from a full-data random forest
+rf_full <- ranger(dependent.variable.name = "death",
+                  data = model_df[, c("death", feat_engineered)],
+                  probability = TRUE, num.trees = 500, min.node.size = 5,
+                  importance = "impurity", seed = 42)
+imp_df <- tibble(Feature = names(rf_full$variable.importance),
+                 Importance = as.numeric(rf_full$variable.importance)) %>%
+  arrange(desc(Importance)) %>% slice_head(n = 12)
+
+# operating point: threshold catching ~70% of deaths 
+sens_target <- 0.70
+n_deaths    <- sum(model_df$death == 1)
+ord <- tibble(p = oof_rf, y = as.integer(as.character(model_df$death))) %>%
+  arrange(desc(p)) %>% mutate(tp = cumsum(y), sens = tp / n_deaths)
+cut_row   <- ord %>% filter(sens >= sens_target) %>% slice_head(n = 1)
+thr       <- cut_row$p
+pred_flag <- as.integer(oof_rf >= thr)
+truth     <- as.integer(as.character(model_df$death))
+TP <- sum(pred_flag == 1 & truth == 1); FP <- sum(pred_flag == 1 & truth == 0)
+FN <- sum(pred_flag == 0 & truth == 1); TN <- sum(pred_flag == 0 & truth == 0)
+ppv              <- TP / (TP + FP)
+alerts_per_catch <- (TP + FP) / TP
+
+
+# 5 · DESCRIPTIVE STATISTICS + EFFECT SIZES (report Tables 2 & 4)
+
+cliffs_delta <- function(xd, ys) {                      
+  x <- xd[!is.na(xd)]; y <- ys[!is.na(ys)]
+  W <- suppressWarnings(wilcox.test(x, y)$statistic)
+  as.numeric(2 * W / (length(x) * length(y)) - 1)
+}
+cohens_d <- function(xd, ys) {
+  x <- xd[!is.na(xd)]; y <- ys[!is.na(ys)]
+  (mean(x) - mean(y)) /
+    sqrt(((length(x) - 1) * var(x) + (length(y) - 1) * var(y)) / (length(x) + length(y) - 2))
+}
+magnitude <- function(dl) ifelse(abs(dl) < 0.15, "negligible",
+                          ifelse(abs(dl) < 0.33, "small",
+                          ifelse(abs(dl) < 0.47, "medium", "large")))
+
+vital_map <- c(Age = "Age", `Resp. rate` = "RespRate_median", Temperature = "Temp_median",
+               `Systolic BP` = "SysABP_median", `Diastolic BP` = "DiasABP_median",
+               `NI systolic BP` = "NISysABP_median", `NI diastolic BP` = "NIDiasABP_median")
+
+desc_rows <- lapply(seq_along(vital_map), function(i) {
+  cname <- vital_map[i]
+  col   <- if (cname == "Age") icu[["Age"]] else obs[[cname]]
+  s  <- col[icu$In.hospital_death == 0]
+  dd <- col[icu$In.hospital_death == 1]
+  dl <- cliffs_delta(dd, s)
+  tibble(Variable            = names(vital_map)[i],
+         `Median (survived)`  = round(median(s,  na.rm = TRUE), 2),
+         `Median (died)`      = round(median(dd, na.rm = TRUE), 2),
+         `p (Mann-Whitney)`   = format.pval(suppressWarnings(wilcox.test(s, dd)$p.value),
+                                            digits = 2, eps = 1e-16),
+         `Cliff's delta`      = round(dl, 2),
+         `Cohen's d`          = round(cohens_d(dd, s), 2),
+         Magnitude            = magnitude(dl))
+})
+desc_tbl <- bind_rows(desc_rows)
+
+# 6 · STANDARDISED LOGISTIC ODDS RATIOS + VIF
+
+feat_or <- c("Age", "Gender", "SysABP_median", "DiasABP_median", "NISysABP_median",
+             "NIDiasABP_median", "Temp_median", "time_in_minutes")
+md_or <- model_df
+for (v in setdiff(feat_or, "Gender")) md_or[[v]] <- as.numeric(scale(md_or[[v]]))
+m_or <- glm(as.formula(paste("death ~", paste(feat_or, collapse = " + "))),
+            data = md_or, family = binomial)
+co    <- summary(m_or)$coefficients[-1, , drop = FALSE]
+or_df <- tibble(term = rownames(co),
+                OR = exp(co[, "Estimate"]),
+                lo = exp(co[, "Estimate"] - 1.96 * co[, "Std. Error"]),
+                hi = exp(co[, "Estimate"] + 1.96 * co[, "Std. Error"])) %>%
+  mutate(label = recode(term,
+                        Age = "Age", Gender = "Sex (male)",
+                        SysABP_median = "Systolic BP", DiasABP_median = "Diastolic BP",
+                        NISysABP_median = "NI systolic BP", NIDiasABP_median = "NI diastolic BP",
+                        Temp_median = "Temperature", time_in_minutes = "Obs. window"))
+
+cont    <- setdiff(feat_or, "Gender")
+max_vif <- max(sapply(cont, function(v) {
+  r2 <- summary(lm(as.formula(paste(v, "~", paste(setdiff(cont, v), collapse = " + "))), icu))$r.squared
+  1 / (1 - r2)
+}))
+
+# 7 · CALIBRATION + BRIER 
+
+cal_df <- tibble(p = oof_rf, y = as.integer(as.character(model_df$death))) %>%
+  mutate(bin = ntile(p, 10)) %>%
+  group_by(bin) %>% summarise(pred = mean(p), obs = mean(y), n = n(), .groups = "drop")
+brier    <- mean((oof_rf - as.integer(as.character(model_df$death)))^2)
+brier_ns <- mean((mean(icu$In.hospital_death) - as.integer(as.character(model_df$death)))^2)
+avg_prec <- {
+  o <- tibble(p = oof_rf, y = as.integer(as.character(model_df$death))) %>% arrange(desc(p)) %>%
+    mutate(tp = cumsum(y), prec = tp / row_number(), rec = tp / n_deaths)
+  sum(diff(c(0, o$rec)) * o$prec)
+}
+
+
+# 8 · COHORT + BENCHMARK TABLES 
+mort_ci <- wilson(sum(icu$In.hospital_death), nrow(icu))
+cohort_tbl <- tibble(
+  Metric = c("Patients", "In-hospital deaths", "Mortality (95% CI)", "Mean age (yr)", "Male (%)"),
+  Value  = c(comma(nrow(icu)),
+             as.character(sum(icu$In.hospital_death)),
+             sprintf("%.1f%% [%.1f-%.1f]", mean(icu$In.hospital_death) * 100,
+                     mort_ci["lo"], mort_ci["hi"]),
+             sprintf("%.1f", mean(icu$Age)),
+             sprintf("%.1f", mean(icu$Gender == 1) * 100)))
+
+bench_tbl <- tibble(
+  `Model / score` = c("This study - logistic (vitals + age)", "This study - random forest",
+                      "APACHE II", "SAPS II", "SOFA"),
+  `Typical AUC`   = c(sprintf("~ %.2f", mean(auc_base_glm)), sprintf("~ %.2f", mean(auc_eng_rf)),
+                      "0.77-0.81", "0.75-0.79", "0.74-0.79"),
+  `Inputs required` = c("Vitals + age only", "Vitals + age only",
+                        "Physiology + labs + GCS + chronic health",
+                        "Physiology + labs + GCS + admission type",
+                        "Organ labs + GCS + MAP + ventilation"))
+```
+
+1 · Start here
+=======================================================================
+
+Row {data-height=150}
+-----------------------------------------------------------------------
+
+### Patients we studied
+
+```{r}
+valueBox(format(nrow(icu), big.mark = ","), icon = "fa-users", color = col_surv)
+```
+
+### Sadly did not survive
+
+```{r}
+valueBox(paste0(round(mean(icu$In.hospital_death) * 100, 1), "%"),
+         icon = "fa-heartbeat", color = col_died)
+```
+
+### How good is our tool?
+
+```{r}
+valueBox(round(best_auc, 2), icon = "fa-chart-line", color = "#F39C12",
+         caption = "Ranking skill: 0.5 = guessing, 1.0 = perfect")
+```
+
+### The improvement we found
+
+```{r}
+valueBox(paste0("+", round(lift, 3)), icon = "fa-arrow-up", color = col_gain,
+         caption = "Improvement from smarter clues (no new data)")
+```
+
+Row
+-----------------------------------------------------------------------
+
+### The big question, and the short answer {data-width=640}
+
+<div style="padding:6px 14px; font-size:19px; line-height:1.55">
+<b>What we're trying to do?</b> Hospitals already measure simple things for every
+intensive-care patient blood pressure, temperature, breathing rate. We asked one
+plain question: can these everyday numbers, plus the patient's age, help spot who is
+in danger of dying <b>early enough to act</b> and if we're clever about how we use
+them, can we spot it better?
+<br><br>
+<b>The short answer.</b>
+<ul style="margin-top:4px">
+<li><b>Yes, there's a real warning signal:</b> in the everyday numbers dying patients
+tend toward low blood pressure, low temperature and fast breathing.</li>
+<li><b>Being clever helps:</b> Asking smarter questions of the same numbers makes the
+tool noticeably better with no new tests.</li>
+<li><b>But it's a gentle nudge, not a crystal ball:</b> It's good enough to say
+"keep an eye on this patient," not to make life-and-death calls on its own because
+the most powerful clues (lab tests, consciousness, breathing machines) aren't in this data.</li>
+</ul>
+<b>The verdict:</b> a useful early-warning tool worth building as a
+prototype not a finished predictor to launch.
+<br><br>
+</div>
+
+### The group we looked at {data-width=360}
+
+```{r}
+htmltools::div(
+  style = "height: 260px;",
+  datatable(cohort_tbl, rownames = FALSE, colnames = c("", ""),
+            fillContainer = FALSE,
+            options = list(dom = "t", ordering = FALSE))
+)
+```
+
+
+> ~ We studied 3,600 intensive-care stays. About 1 in 7 patients did not survive. That "1 in 7" matters later because most people survive, a lazy tool that always guesses "will survive" would look 86% "accurate" while helping nobody so we judge our tool a smarter way instead.
+
+
+2 · The surprise
+=======================================================================
+
+Row {data-height=130}
+-----------------------------------------------------------------------
+
+### Sometimes the blank tells you more than the number
+
+<div style="padding:6px 14px; font-size:19px; line-height:1.5">
+Here is something odd but powerful. For most patients, <b>nobody wrote down a breathing
+rate</b>. That blank is not random, a nurse tends to skip it when a patient is on a
+breathing machine or when the ward is hectic. So the very fact that it is missing is
+itself a clue about how sick the patient was.
+</div>
+
+Row
+-----------------------------------------------------------------------
+
+### Which measurements often go unrecorded
+
+```{r}
+p <- ggplot(miss_df, aes(reorder(Vital, pct), pct,
+                         text = sprintf("%.1f%% imputed", pct))) +
+  geom_col(fill = col_surv, width = 0.7) +
+  geom_hline(yintercept = 50, linetype = "dashed", colour = col_died) +
+  geom_text(aes(label = sprintf("%.0f%%", pct)), nudge_y = 5, size = 4) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 100), expand = expansion(mult = c(0, 0.12))) +
+  labs(x = NULL, y = "% of patients never measured (imputed)") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p, tooltip = "text")
+```
+
+> ~ Each bar is how often that measurement was left blank. The dashedline marks "half of all patients" breathing rate one of the most useful warning signs is exactly the one most often missing (over 7 in 10 patients).
+
+### Patients with no breathing rate recorded were about twice as likely to die
+
+```{r}
+rr_bar <- tibble(
+  group = factor(c("Charted", "Not charted"), levels = c("Charted", "Not charted")),
+  mort  = c(rr_b / rr_n2, rr_a / rr_n1) * 100,
+  lo    = c(rr_ci_yes["lo"], rr_ci_not["lo"]),
+  hi    = c(rr_ci_yes["hi"], rr_ci_not["hi"])
+)
+p <- ggplot(rr_bar, aes(group, mort, fill = group)) +
+  geom_col(width = 0.6) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.15, linewidth = 0.7) +
+  geom_text(aes(y = hi, label = sprintf("%.1f%%", mort)), vjust = -0.8,
+            fontface = "bold", size = 4.3) +
+  scale_fill_manual(values = c(Charted = col_surv, `Not charted` = col_died), guide = "none") +
+  labs(x = NULL, y = "In-hospital mortality (%)") +
+  ylim(0, 20) +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+p
+```
+
+> ~ The two bars compare how often patients died, depending on whether their breathing rate was written down. The thin lines on top show how sure we are. Patients whose breathing rate was never recorded died about **twice as often** (`r sprintf("%.0f", rr_a/rr_n1*100)` out of 100 vs `r sprintf("%.0f", rr_b/rr_n2*100)` out of 100). The blank itself is a warning sign, so we keep "was it measured?" as a clue rather than throwing it away.
+
+3 · Who is most at risk
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### Most patients survive — but not all
+
+```{r}
+plot_data <- icu %>% count(Outcome)
+p <- ggplot(plot_data, aes(Outcome, n, fill = Outcome, text = paste0(n, " patients "))) +
+  geom_col(width = 0.55) +
+  geom_text(aes(y = n + (max(n) * 0.03), label = n), vjust = -0.4, size = 4) +
+  scale_fill_manual(values = pal) +
+  labs(x = NULL, y = "Patients") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black")) + theme(legend.position = "none")
+ggplotly(p, tooltip = "text")
+```
+
+> ~ About 14 in 100 patients don't survive. Because that's a small slice, plain "accuracy" is a trap (always guessing "survives" scores 86% and helps no one), so later we judge the tool on how well it "ranks" risk instead.
+
+### Older patients are at higher risk
+
+```{r}
+mort_age <- icu %>% group_by(AgeGroup) %>%
+  summarise(rate = mean(In.hospital_death) * 100, n = n(), .groups = "drop")
+p <- ggplot(mort_age, aes(AgeGroup, rate, fill = rate,
+                          text = paste0(round(rate, 1), "% of ", n, " patients"))) +
+  geom_col(width = 0.6) +
+  geom_text(aes(y = rate + (max(rate) * 0.03), label = paste0(round(rate, 1), "%")),
+            vjust = -1.2, size = 4) +
+  scale_fill_gradient(low = "#F9C74F", high = col_died) +
+  labs(x = "Age group", y = "Mortality (%)") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black")) + theme(legend.position = "none")
+ggplotly(p, tooltip = "text")
+```
+
+> ~ Risk rises steadily with age is the oldest group dies about 2.5× as often as the youngest. Age is the strongest single clue, but doctors already know a patient's age, so a warning built only on age adds little that's new.
+
+Row
+-----------------------------------------------------------------------
+
+### Age tilts the odds, but doesn't decide
+
+```{r}
+p <- ggplot(icu, aes(Age, fill = Outcome)) +
+  geom_density(alpha = 0.55) +
+  scale_fill_manual(values = pal) +
+  labs(x = "Age (years)", y = "Density", fill = NULL) +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p)
+```
+
+> ~ Each curve shows where a group's ages pile up. The two curves overlap a lot. Older patients are at higher risk on average, but plenty of older patients survive and some younger ones don't age nudges the odds, it doesn't decide any one case.
+
+### Men and women: about the same
+
+```{r}
+sex_tbl <- icu %>% count(Sex, Outcome) %>% group_by(Sex) %>%
+  mutate(pct = n / sum(n) * 100)
+
+p <- ggplot(sex_tbl, aes(Sex, pct, fill = Outcome,
+                         text = paste0(round(pct, 1), "%"))) +
+  geom_col(width = 0.5) +
+  geom_text(aes(label = paste0(round(pct, 1), "%")),
+            position = position_stack(vjust = 0.5),
+            size = 4,
+            color = "white") +
+  scale_fill_manual(values = pal) +
+  labs(x = NULL, y = "Percentage", fill = NULL) +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+
+ggplotly(p, tooltip = "text")
+```
+
+> ~ The survive/die split is almost identical for men and women, so sex barely helps the prediction here.
+
+4 · Do the vital signs differ?
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### Blood pressure tends to be a little lower in patients who die
+
+```{r}
+p <- ggplot(fe, aes(Outcome, Sys_median, fill = Outcome)) +
+  geom_violin(alpha = 0.5) + geom_boxplot(width = 0.15, outlier.size = 0.5) +
+  scale_fill_manual(values = pal) +
+  labs(x = NULL, y = "Median systolic BP (mmHg)") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black")) + theme(legend.position = "none")
+ggplotly(p)
+```
+
+> ~ The fat part shows where most patients sit, the little box marks the typical value. If the two shapes barely shift, the difference is small. Non-survivors sit a few points lower a real but gentle shift.
+
+### Temperature runs slightly lower too
+
+```{r}
+p <- ggplot(fe, aes(Outcome, Temp_median, fill = Outcome)) +
+  geom_violin(alpha = 0.5) + geom_boxplot(width = 0.15, outlier.size = 0.5) +
+  scale_fill_manual(values = pal) +
+  labs(x = NULL, y = "Median temperature (°C)") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black")) + theme(legend.position = "none")
+ggplotly(p)
+```
+
+> ~ A mild "running cold" trend in patients who die again real, again small, with lots of overlap.
+
+Row
+-----------------------------------------------------------------------
+
+### The differences are real but small
+
+```{r}
+datatable(desc_tbl, rownames = FALSE,
+          options = list(dom = "t", ordering = FALSE),
+          caption = htmltools::tags$caption(
+            style = "caption-side: top; text-align: left; color:#2C3E50; font-weight:bold;",
+            "Median vitals by outcome with Mann-Whitney tests and effect sizes (observed values)")) %>%
+  formatStyle("Magnitude", fontWeight = "bold") %>%
+  formatStyle("Cliff's delta", fontWeight = "bold")
+```
+
+> ~ With thousands of patients, even tiny gaps show up as "statistically significant" (the p column). So we also measured **how big** each gap really is (the last three columns). Read the **Magnitude** column, almost every difference is negligible or small. These numbers are enough to notice across a big crowd, but not enough to judge one patient with confidence.
+
+### These measurements tend to move together
+
+```{r}
+corr_cols <- c(Age = "Age", `Sys BP` = "Sys_median", `Dias BP` = "Dias_median",
+               MAP = "MAP_median", `Pulse Pr.` = "PulsePressure",
+               Temp = "Temp_median", `Resp rate` = "RespRate_median",
+               `ICU mins` = "time_in_minutes", Mortality = "In.hospital_death")
+cm <- cor(fe[, corr_cols], use = "complete.obs")
+rownames(cm) <- colnames(cm) <- names(corr_cols)
+
+lvl <- names(corr_cols)
+corr_long <- as.data.frame(as.table(cm)) |>
+  setNames(c("Var1", "Var2", "corr")) |>
+  mutate(Var1 = factor(Var1, levels = lvl),
+         Var2 = factor(Var2, levels = rev(lvl)))
+
+p <- ggplot(corr_long, aes(Var1, Var2, fill = corr,
+                           text = sprintf("%s vs %s: %.2f", Var1, Var2, corr))) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", corr)), size = 3, colour = "black") +
+  scale_fill_gradient2(low = col_died, mid = "white", high = col_surv,
+                       midpoint = 0, limits = c(-1, 1), name = NULL) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(text = element_text(colour = "black"),
+        axis.text = element_text(colour = "black"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+ggplotly(p, tooltip = "text")
+```
+
+> ~ blue = two things rise together, red = one rises as the other falls, the number is the strength (−1 to +1). "Mortality" is the bottom row/right column. The blood-pressure measures echo each other, but no single vital lines up strongly with death which is exactly why we combine many of them instead of trusting one.
+
+5 · Smarter clues
+=======================================================================
+
+Row {data-height=150}
+-----------------------------------------------------------------------
+
+### Asking better questions of the same numbers
+
+<div style="padding:6px 14px; font-size:20px; line-height:1.5">
+A single "typical" reading hides the story. From the <b>same</b> numbers we can ask
+sharper questions, <b>how bad did it get</b> at the worst moment (lowest blood pressure)?
+<b>How much did it swing</b> (biggest minus smallest)? <b>Which way was it heading</b>
+(end vs start)? Did it cross a <b>danger line</b> a nurse would recognise (very low BP,
+fever, fast breathing)? These extra clues are what the first version of the tool never had
+and we invent no new measurement to get them.
+</div>
+
+Row
+-----------------------------------------------------------------------
+
+### The worst moment tells us more than the average
+
+```{r}
+p <- ggplot(fe, aes(Outcome, Sys_lowest, fill = Outcome)) +
+  geom_violin(alpha = 0.5) + geom_boxplot(width = 0.15, outlier.size = 0.5) +
+  scale_fill_manual(values = pal) +
+  labs(x = NULL, y = "Lowest systolic BP (mmHg)") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black")) + theme(legend.position = "none")
+ggplotly(p)
+```
+
+> ~ The gap between survivors and non-survivors is wider here (lowest blood pressure) than for the average reading the worst moment of the stay carries more warning than the typical moment.
+
+### Danger-sign checkboxes fire more often in patients who died
+
+```{r}
+flag_tbl <- fe %>% group_by(Outcome) %>%
+  summarise(across(c(hypotension, low_MAP, fever, tachypnea), ~ mean(.) * 100),
+            .groups = "drop") %>%
+  pivot_longer(-Outcome, names_to = "Flag", values_to = "pct") %>%
+  mutate(Flag = recode(Flag, hypotension = "BP < 90", low_MAP = "MAP < 65",
+                       fever = "Fever", tachypnea = "Fast breathing"))
+p <- ggplot(flag_tbl, aes(Flag, pct, fill = Outcome,
+                          text = paste0(round(pct, 1), "%"))) +
+  geom_col(position = "dodge", width = 0.7) +
+  geom_text(aes(y = pct + (max(pct) * 0.03), label = paste0(round(pct, 1), "%")),
+            position = position_dodge(width = 0.7),
+            size = 4) +
+  scale_fill_manual(values = pal) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = NULL, y = "% of patients with flag", fill = NULL) +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p, tooltip = "text")
+```
+
+> ~ Each pair of bars is one danger sign, blue = survived, red = died. Every danger sign shows up more often in patients who died. Each one alone is weak, but stacked together they give the tool something concrete to work with.
+
+6 · How well can we predict?
+=======================================================================
+
+Column
+-----------------------------------------------------------------------
+
+### Smarter clues, better predictions
+
+```{r}
+res_tbl <- tibble(
+  Model = c("Logistic - plain median vitals",
+            "Logistic - engineered features",
+            "Random forest - engineered features"),
+  `CV AUC` = c(mean(auc_base_glm), mean(auc_eng_glm), mean(auc_eng_rf)),
+  `± SD`   = c(sd(auc_base_glm),  sd(auc_eng_glm),  sd(auc_eng_rf))
+) %>% mutate(across(where(is.numeric), ~ round(., 2)))
+datatable(res_tbl, rownames = FALSE, options = list(dom = "t")) %>%
+  formatStyle("CV AUC", fontWeight = "bold")
+```
+
+> ~ It runs from 0.5 (pure guessing) to 1.0 (perfect) and measures how often the tool ranks the sicker patient ahead of the healthier one. The smarter clues lift the score from about **0.62 to 0.71** a real, repeatable gain, using no new data.
+
+### What raises the risk most and by how much
+
+```{r}
+p <- ggplot(or_df, aes(OR, reorder(label, OR))) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.2, colour = col_surv, linewidth = 1) +
+  geom_point(size = 3.2, colour = col_died) +
+  scale_x_log10() +
+  labs(x = "Risk multiplier  (left = lowers risk  |  right = raises risk)", y = NULL) +
+  theme_minimal(base_size = 12) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p)
+```
+
+> ~ Each dot is one factor. A dot to the **right** of the line raises risk, to the **left** lowers it. The line through each dot shows how sure we are (if it crosses the middle line, that factor is uncertain). Age raises risk the most, and a lower body temperature independently raises it too. The blood-pressure numbers each add only a little once age is accounted for.
+
+Column
+-----------------------------------------------------------------------
+
+### What the tool relies on most
+
+```{r}
+p <- ggplot(imp_df, aes(reorder(Feature, Importance), Importance,
+                        text = round(Importance, 1))) +
+  geom_col(fill = col_surv, width = 0.7) +
+  coord_flip() +
+  labs(x = NULL, y = "Importance") +
+  theme_minimal(base_size = 12) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p, tooltip = "text")
+```
+
+> ~ Age leads, but many of the tool's top clues are the **smarter ones we built**  lowest blood pressure, biggest swing, temperature drift. Feature engineering earning its keep.
+
+### Does the smarter tool actually rank patients better?
+
+```{r}
+roc_df <- bind_rows(
+  tibble(fpr = 1 - roc_base$specificities, tpr = roc_base$sensitivities,
+         Model = sprintf("Plain vitals (AUC %.3f)", as.numeric(roc_base$auc))),
+  tibble(fpr = 1 - roc_eng$specificities,  tpr = roc_eng$sensitivities,
+         Model = sprintf("Engineered RF (AUC %.3f)", as.numeric(roc_eng$auc)))
+)
+p <- ggplot(roc_df, aes(fpr, tpr, colour = Model)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_line(linewidth = 1.1) +
+  scale_colour_manual(values = c(col_surv, col_died)) +
+  labs(x = "False alarms (share of survivors)", y = "Real deaths caught (share of deaths)", colour = NULL) +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black")) + theme(legend.position = "bottom")
+ggplotly(p) |>
+  layout(legend = list(x = 0.97, y = 0.03, xanchor = "right", yanchor = "bottom",
+                       bgcolor = "rgba(255,255,255,0.6)"))
+```
+
+> ~ A line that hugs the **top-left corner** is better it catches more real cases with fewer false alarms. The straight diagonal is pure guessing. The smarter tool (red) bends further toward the corner, so it ranksat-risk patients better than the plain version (blue). Both are tested on patients the tool never learned from, so this is an honest comparison.
+
+7 · The catch: false alarms
+=======================================================================
+
+Row {data-height=150}
+-----------------------------------------------------------------------
+
+### If we set the alarm to catch 7 in 10 deaths…
+
+```{r}
+htmltools::HTML(sprintf('
+<div style="padding:6px 14px; font-size:18px; line-height:1.55">
+A model gives a risk score, not a yes/no. Pick the threshold that catches
+<b>%.0f%%</b> of the patients who actually die, and here is the trade-off,
+of every 100 alerts only about <b>%.0f</b> are real, so we raise roughly
+<b>%.1f alerts for every true deterioration caught</b>. That is why an ICU product
+should show a "graded, tunable risk score", not a blaring binary alarm.
+</div>', sens_target * 100, ppv * 100, alerts_per_catch))
+```
+
+Row
+-----------------------------------------------------------------------
+
+### What happens if we tune it to catch 70% of deaths
+
+```{r}
+cm_df <- expand.grid(Predicted = c("Flagged", "Not flagged"),
+                     Actual = c("Died", "Survived")) %>%
+  mutate(n = c(TP, FN, FP, TN),
+         label = c("True positive", "False negative",
+                   "False positive", "True negative"))
+p <- ggplot(cm_df, aes(Actual, Predicted, fill = n)) +
+  geom_tile(colour = "white", linewidth = 2) +
+  geom_text(aes(label = paste0(label, "\n", n)), size = 4) +
+  scale_fill_gradient(low = "#EAF2FB", high = col_surv) +
+  labs(x = "Actual outcome", y = "Model decision", fill = "Patients") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p)
+```
+
+> ~ The top row is patients who died the tool caught most (left) but missed a few (right). The bottom-left block is **false alarms**, survivors the tool worried about needlessly. Catching most of the real deaths comes at the price of a big pile of false alarms the honest cost of predicting a rare event from limited information.
+
+### Can we trust the risk percentages?
+
+```{r}
+p <- ggplot(cal_df, aes(pred, obs)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_line(colour = col_surv, linewidth = 1) +
+  geom_point(colour = col_died, size = 2.4) +
+  labs(x = "Risk the tool predicted", y = "Share who actually died") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p)
+```
+
+> ~ When the tool says "30% risk," do about 30% of those patients really die? If the dots sit on the dashed line, the percentages are trustworthy. Our dots sit close to the line, so the tool's percentages mean what they say a must have if we want to show a graded risk number rather than a blaring alarm.
+
+Row
+-----------------------------------------------------------------------
+
+### Catching more cases means more false alarms
+
+```{r}
+pr <- ord %>% mutate(prec = tp / row_number(), recall = sens)
+p <- ggplot(pr, aes(recall, prec)) +
+  geom_line(colour = col_died, linewidth = 1) +
+  geom_hline(yintercept = mean(icu$In.hospital_death), linetype = "dashed",
+             colour = "grey50") +
+  labs(x = "Sensitivity (share of deaths caught)",
+       y = "Precision (share of alerts that are real)") +
+  theme_minimal(base_size = 13) + theme(text = element_text(colour = "black"), axis.text = element_text(colour = "black"), axis.title = element_text(colour = "black"), plot.title = element_text(colour = "black"))
+ggplotly(p)
+```
+
+> · Going right (catching more real deaths) drags the line down (fewer of the alarms are real). There's no free lunch the more deaths we insist on catching, the more false alarms we accept. That's why this should be a tunable dial, not a fixed alarm.
+
+8 · How we compare, and who it's for
+=======================================================================
+
+Row
+-----------------------------------------------------------------------
+
+### The big hospital scores are more accurate but need far more
+
+```{r}
+htmltools::div(
+  style = "height: 300px;",
+  datatable(bench_tbl, rownames = FALSE,
+            fillContainer = FALSE,
+            options = list(dom = "t", ordering = FALSE),
+            caption = htmltools::tags$caption(
+              style = "caption-side: top; text-align: left; color:#2C3E50; font-weight:bold;",
+              "Indicative in-hospital AUCs (external-validation literature: Czajka et al., 2020; Rahmatinejad et al., 2022)")))
+```
+
+> ~ The established hospital scoring systems (APACHE, SAPS, SOFA) predict better but only because they use lab tests, brain-function checks, urine output and ventilation, all collected by hand. Our tool uses **only what the sensors already stream**. Different tool, different job.
+
+### The business read, and the region it's for
+
+```{r}
+htmltools::HTML('
+<div style="padding:6px 14px; font-size:19px; line-height:1.55">
+<b>Positioning: </b> The value of a vitals-only flag is <b>coverage and timeliness</b>, not
+peak accuracy a continuous, near-zero-marginal-cost first-pass filter that runs on data the
+sensors already stream, where APACHE/SOFA need intermittent lab panels.
+<br><br>
+<b>Regional caveat: </b> This cohort is a single <b>US database (MIMIC-II)</b> with age capped
+at 90. Its age-mortality gradient and case mix may not transfer to a <b>European wearables
+population</b> or to non-ICU settings which is exactly where an IoT product would operate.
+Any product claim must be re-validated on a European cohort representative of the target market
+before launch.
+<br><br>
+<b>Verdict: </b> Fund a <b>scoped prototype</b>, not a launch: fuse vitals with a few high-value
+inputs (neurological status, lactate, ventilation), use temporal trends rather than static
+summaries, and validate on the target region. Success criterion: AUC ≥ 0.75 on a European
+validation cohort.
+</div>')
+```
+
+
+
+9 · The data
+=======================================================================
+
+### The full table, if you want to look for yourself
+
+```{r}
+show_cols <- c("Age", "Sex", "Outcome", "Sys_median", "Sys_lowest", "MAP_lowest",
+               "PulsePressure", "Sys_range", "Temp_median", "Temp_change",
+               "hypotension", "low_MAP", "fever", "tachypnea", "time_in_minutes")
+datatable(fe[, show_cols] %>% mutate(across(where(is.numeric), ~ round(., 1))),
+          rownames = FALSE, filter = "top",
+          options = list(pageLength = 12, scrollX = TRUE))
+```
+
+This is the actual data behind every chart one row per patient, with
+the raw vital signs and the smarter clues we built. Use the boxes at the top of each column
+to search or filter.
